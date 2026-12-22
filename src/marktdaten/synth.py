@@ -66,26 +66,26 @@ def _iso_ns(t: datetime) -> str:
     return t.strftime("%Y-%m-%dT%H:%M:%S.%f") + "000Z"     # Deutsche Börse: Nanosekunden
 
 
+def _json(d: dict) -> str:
+    return json.dumps(d, separators=(",", ":"))            # ohne Leerzeichen wie im Original; der Sammler filtert danach
+
+
 def xetra(start: datetime, minuten: int = 1, seed: int = 1) -> tuple[list[str], list[str]]:
     """(pretrade-Zeilen, posttrade-Zeilen) im JSON-Format der Deutschen Börse."""
     pre, post = [], []
     for n, (t, w, bid, ask, kauf, verkauf, trade) in enumerate(Markt(seed).ablauf(start, minuten)):
         ts = _iso_ns(t)
-        basis = {"messageId": "pretrade", "instrumentIdentificationCode": w.isin, "priceCurrency": "EUR",
-                 "updateDateAndTime": ts}
-        pre.append(json.dumps({**basis, "bestBid": bid, "bestBidQty": kauf[0][1]}))
-        pre.append(json.dumps({**basis,
-                               "aggregatedNumberOfOrdersAndQuotesBid": [{"noOfOrders": o} for *_, o in kauf],
-                               "aggregatedNumberOfOrdersAndQuotesAsk": [{"noOfOrders": o} for *_, o in verkauf],
-                               "mdBidMktDepthGroup1": [{"price": p, "quantity": m} for p, m, _ in kauf],
-                               "mdAskMktDepthGroup1": [{"price": p, "quantity": m} for p, m, _ in verkauf]}))
+        seite = lambda stufen: [{"price": p, "quantity": m, "aggregatedNumberOfOrdersAndQuotes": o, "updateDateAndTime": ts}
+                                for p, m, o in stufen]
+        basis = {"messageId": f"XETA{w.isin}EUR{n:016X}", "rts": 1, "instrumentIdentificationCode": w.isin,
+                 "priceCurrency": "EUR", "priceNotation": "MONE"}
+        pre.append(_json({**basis, "venue": "XETA", "tradingSystem": "CLOB", "tradingSystemPhase": "COTR",
+                          "publicationDateAndTime": ts, "side": {"BUYI": seite(kauf), "SELL": seite(verkauf)}}))
         if trade:
-            post.append(json.dumps({"messageId": "posttrade", "instrumentIdentificationCode": w.isin,
-                                    "priceCurrency": "EUR", "tradingSystem": "1", "mmtTradingMode": "2",
-                                    "mmtAlgoInd": "H" if n % 3 else "-", "price": trade[0], "quantity": trade[1],
-                                    "tradingDateAndTime": ts, "publicationDateAndTime": ts,
-                                    "transactionIdentificationCode": f"SYN{n:010d}",
-                                    "venueOfExecution": "XETR", "venueOfPublication": "XETR"}))
+            post.append(_json({**basis, "tradingDateAndTime": ts, "price": trade[0], "quantity": trade[1],
+                               "venueOfExecution": "XETA", "publicationDateAndTime": ts, "venueOfPublication": "XCEF",
+                               "transactionIdentificationCode": f"SYN{n:010d}", **({"flags": "ALGO"} if n % 3 else {}),
+                               "tradingSystem": "CLOB"}))
     return pre, post
 
 

@@ -1,7 +1,9 @@
 """Offline-Tests der Parser. Alle Werte sind erfunden (ISINs mit ZZ), die Formate entsprechen den Originalen."""
 import json
+import tempfile
 import unittest
 from datetime import datetime, timezone
+from pathlib import Path
 
 from marktdaten import synth
 from marktdaten.buch import Orderbuch
@@ -9,6 +11,9 @@ from marktdaten.modell import KAUF, VERKAUF, BuchSeite, BuchStufe, Quote, Trade,
 from marktdaten.quellen import BOEAG, CBOE, EQUIDUCT, EURONEXT, GETTEX, NGM, NORDIC, TRADEGATE, XETRA
 
 START = datetime(2026, 1, 5, 9, 0, tzinfo=timezone.utc)
+# Gemeinsame Felder einer Meldung der Deutschen Börse im Format seit November 2026
+NEU = {"messageId": "XETAZZ0000000011EUR0000000000000001", "rts": 1, "instrumentIdentificationCode": "ZZ0000000011",
+       "priceCurrency": "EUR", "priceNotation": "MONE", "publicationDateAndTime": "2026-12-01T09:00:00.000000001Z"}
 
 
 class Modell(unittest.TestCase):
@@ -31,11 +36,67 @@ class DeutscheBoerse(unittest.TestCase):
         ereignisse = [e for z in pre for e in XETRA.umwandeln(json.loads(z))]
         seiten = [e for e in ereignisse if isinstance(e, BuchSeite)]
         self.assertTrue(seiten and all(len(e.stufen) == 5 for e in seiten))
-        self.assertTrue(any(isinstance(e, Quote) for e in ereignisse))
+        self.assertTrue(all(e.venue == "XETR" for e in seiten))          # Buch unter dem Hauptplatz, nicht dem Segment
         trades = [e for z in post for e in XETRA.umwandeln(json.loads(z))]
-        self.assertTrue(trades and all(isinstance(t, Trade) and t.venue == "XETR" for t in trades))
+        self.assertTrue(trades and all(isinstance(t, Trade) and t.venue == "XETA" for t in trades))
 
-    def test_retail_und_teilupdate(self):
+    def test_neu_ganzes_buch(self):
+        """Fehlende Seite = leer, Retail unsortiert mit doppeltem Preis, Preis 0 (Marktorder) ist keine Stufe."""
+        s = lambda p, m, o=1: {"price": p, "quantity": m, "aggregatedNumberOfOrdersAndQuotes": o,
+                               "updateDateAndTime": "2026-12-01T08:59:59.000000000Z"}
+        d = {**NEU, "tradingSystem": "RETL", "tradingSystemPhase": "COTR", "retail": "RETL",
+             "side": {"BUYI": [s(10.0, 100), s(10.2, 50), s(10.0, 20, 2), s(0, 7)]}}
+        kauf, verkauf = XETRA.umwandeln(d)
+        self.assertEqual((kauf.seite, kauf.buch, kauf.stufen), (KAUF, "retail", [(10.2, 50, 1), (10.0, 120, 3)]))
+        self.assertEqual((verkauf.seite, verkauf.stufen), (VERKAUF, []))
+        self.assertEqual(iso_aus_ns(kauf.ts), NEU["publicationDateAndTime"])
+
+    def test_neu_auktion_leert_buch(self):
+        s = [{"price": 10.0, "quantity": 5, "updateDateAndTime": "2026-12-01T09:00:00.000000000Z"}]
+        d = {**NEU, "tradingSystem": "CLOB", "side": {"BUYI": s, "SELL": s, "X": s}}
+        self.assertEqual([len(e.stufen) for e in XETRA.umwandeln({**d, "tradingSystemPhase": "COTR"})], [1, 1])
+        self.assertEqual([len(e.stufen) for e in XETRA.umwandeln({**d, "tradingSystemPhase": "SCAU"})], [0, 0])
+        (q,) = TRADEGATE.umwandeln({**d, "venue": "XGRM", "tradingSystem": "OTHR", "tradingSystemPhase": "SIAU"})
+        self.assertEqual((type(q), q.venue, q.bid, q.ask_menge), (Quote, "XGAT", 10.0, 5))   # Tradegate meldet immer SIAU
+        self.assertEqual(list(TRADEGATE.umwandeln({**d, "side": {}})), [])
+
+    def test_neu_abschluss_modus(self):
+        def modus(zeit, **mehr):
+            (t,) = XETRA.umwandeln({**NEU, "tradingDateAndTime": zeit, "price": 10.0, "quantity": 5, "venueOfExecution": "XETA", **mehr})
+            self.assertIsInstance(t, Trade)
+            return t.extra["mmtTradingMode"]
+        retail = {"tradingSystem": "RETL", "retail": "RETL"}
+        self.assertEqual(modus("2026-12-01T10:00:00.000000000Z"), "2")
+        self.assertEqual(modus("2026-12-01T10:00:00.000000000Z", **retail), "2")
+        self.assertEqual(modus("2026-12-01T16:35:10.000000000Z"), "K")              # 17:35 Uhr Winterzeit
+        self.assertEqual(modus("2026-07-01T15:35:10.000000000Z"), "K")              # 17:35 Uhr Sommerzeit
+        self.assertEqual(modus("2026-12-01T18:26:00.000000000Z", **retail), "4")
+        self.assertEqual(modus("2026-12-01T07:10:00.000000000Z", **retail), "4")
+        self.assertEqual(modus("2026-12-01T10:00:00.000000000Z", mmtTradingMode="I"), "I")   # altes Format bleibt
+
+    def test_neu_kursstand(self):
+        """Durch den Kursstand: Buch und Spread am Hauptplatz, Abendhandel nicht im Kurs, Auktion leert das Buch."""
+        from marktdaten.live.speicher import Speicher
+        from marktdaten.live.zustand import Wert, Zustand
+        with tempfile.TemporaryDirectory() as o:
+            sp = Speicher(Path(o))
+            z = Zustand(sp)
+            w = z.werte[NEU["instrumentIdentificationCode"]] = Wert(NEU["instrumentIdentificationCode"], "ZZ", "Muster", "DE")
+            s = lambda p: [{"price": p, "quantity": 5, "aggregatedNumberOfOrdersAndQuotes": 1, "updateDateAndTime": NEU["publicationDateAndTime"]}]
+            buch = {**NEU, "venue": "XETA", "tradingSystem": "CLOB", "side": {"BUYI": s(9.9), "SELL": s(10.1)}}
+            handel = {**NEU, "quantity": 5, "venueOfExecution": "XETA"}
+            schluessel = ("XETR", w.id, "regulaer")
+            for d in ({**buch, "tradingSystemPhase": "COTR"}, {**handel, "price": 10.0, "tradingDateAndTime": "2026-12-01T09:00:00.000000000Z"},
+                      {**handel, "price": 12.0, "tradingDateAndTime": "2026-12-01T18:00:00.000000000Z", "retail": "RETL"}):
+                for e in XETRA.umwandeln(d):
+                    z.anwenden(e)
+            self.assertEqual((z.buch.bestes(schluessel), w.letzter, w.stueck), ((9.9, 10.1), 10.0, 5))
+            for e in XETRA.umwandeln({**buch, "tradingSystemPhase": "SCAU"}):
+                z.anwenden(e)
+            self.assertEqual(z.buch.bestes(schluessel), (None, None))
+            sp.db.close()
+
+    def test_alt_retail_und_teilupdate(self):
         d = {"messageId": "pretrade", "instrumentIdentificationCode": "ZZ0000000011", "priceCurrency": "EUR",
              "updateDateAndTime": "2026-01-05T09:00:00.000000001Z", "retailFlag": True,
              "aggregatedNumberOfOrdersAndQuotesBid": [{"noOfOrders": 2}],
@@ -43,7 +104,7 @@ class DeutscheBoerse(unittest.TestCase):
         (e,) = XETRA.umwandeln(d)
         self.assertEqual((e.buch, e.seite, e.stufen), ("retail", KAUF, [(10.0, 100.0, 2)]))
 
-    def test_tradegate_feldnamen(self):
+    def test_alt_tradegate_feldnamen(self):
         d = {"messageId": "pretrade", "instrumentIdentificationCode": "ZZ0000000011", "tradingSystem": "7",
              "updateDateAndTime": "2026-01-05T09:00:00.009000000Z", "ask": 11.0, "bid": 10.9,
              "bidQty": 150.0, "askQty": 100.0, "priceCurrency": "EUR", "venueOfExecution": "XGAT"}

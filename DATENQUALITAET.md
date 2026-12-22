@@ -35,6 +35,9 @@ wenn sie älter als 15 Minuten sind. Der Dienst ersetzt deshalb jede Minute die 
   Die Zeitstempel sind die echten Handelszeiten, nicht die Abrufzeit.
 - Abschlüsse außerhalb der Hauptsitzung (nach 17:30 Uhr, MiFID `mmtTradingMode = 4`) gehen nicht
   in Kerzen und Kurs ein. Sie stehen aber in der Tabelle `abschluesse`.
+- Seit November 2026 liefert die Börse keine Handelsart (`mmtTradingMode`) mehr. iC Delta leitet sie ab: Retail-Handel
+  ab 17:30 und vor 9:00 Uhr = `4`, reguläres Buch ab 17:30 Uhr = `K` (Schlussauktion), sonst `2`. Eröffnungs- und
+  Mittagsauktion und Volatilitätsunterbrechungen sind seitdem nicht mehr vom fortlaufenden Handel zu trennen.
 - Kerzen und Kurs kommen nur von Xetra. Tradegate und Cboe Europe stehen zum Vergleich in den
   Abschlüssen bzw. im Orderbuch der Detailansicht.
 - Fehlende Minuten bedeuten nicht „kein Handel“: Die Börse bremst Abrufe (HTTP 429), oder der Dienst
@@ -48,6 +51,7 @@ wenn sie älter als 15 Minuten sind. Der Dienst ersetzt deshalb jede Minute die 
   5 Stufen, `updates` = Anzahl Buchänderungen in der Minute.
 - Xetra führt ein getrenntes **Retail-Buch**, das sich mit dem regulären kreuzen kann. `buch_1m` enthält
   nur das reguläre Buch. Abends (nach 17:30 Uhr) ist das reguläre Buch leer.
+- Während einer Auktion ist das reguläre Buch gekreuzt und nicht handelbar; iC Delta führt es dann als leer.
 - Krypto: Live-Buch aus Binance `depth20@100ms` (20 Stufen, zehnmal je Sekunde), in den Kursstand geht höchstens ein Stand je Sekunde.
 - `buch_1s` (seit 21.10.2026, nur Krypto): Orderflow je Sekunde für die Signal-Schicht: Buch am Sekundenende (5 Stufen plus Summe 6–20),
   Order Flow Imbalance (Stufe 1 und Stufen 1–5), aggressives Kauf-/Verkaufsvolumen aus `aggTrade`, Anzahl Trades, letzter Preis.
